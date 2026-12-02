@@ -379,7 +379,9 @@ def run(request,pending,ask,endpoint,model,provider,gmail,mailbox,contacts,selec
     if action=='overview':
         messages=sorted((m for m in scan.messages if not m.excluded),key=lambda m:m.date or '',reverse=True)
         details='\n\n'.join(f'{i}. {citation(m)}' for i,m in enumerate(messages[:10],1)) or 'Писем не найдено.'
-        return Reply('Последние письма среди просмотренных (важность автоматически не определялась):\n\n'+details+'\n\n'+limits(scan))
+        context={'source':(adapter.kind,adapter.mailbox.casefold()),'messages':messages[:10],
+                 'query_request':combined,'query_action':'overview'}
+        return Reply('Последние письма среди просмотренных (важность автоматически не определялась):\n\n'+details+'\n\n'+limits(scan),context=context)
     if action=='count':
         sender=plan['sender']
         addresses=[v for v in re.findall(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",combined) if valid_email(v)]

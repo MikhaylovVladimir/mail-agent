@@ -29,6 +29,14 @@ class ChatTests(unittest.TestCase):
         self.assertIn('Счёт за поставку бумаги',result.text)
         self.assertIn('Вторая поставка',result.text)
         self.assertIn('синтетический ящик',result.text)
+    def test_overview_selection_and_followup_refer_to_selected_mail(self):
+        overview=self.run_chat('Покажи последние письма',answer('overview'))
+        self.assertEqual(len(overview.context['messages']),3)
+        selected=run('первое','',Mock(side_effect=AssertionError('unexpected model')),'local','test',self.provider,None,'',self.contacts,context=overview.context)
+        self.assertEqual(selected.context['messages'][0].id,'demo-3')
+        follow=run('кто прислал?','',Mock(side_effect=AssertionError('unexpected model')),'local','test',self.provider,None,'',self.contacts,context=selected.context)
+        self.assertIn('events@example.invalid',follow.text)
+        self.assertNotIn('Фрагмент:',follow.text)
     def test_count_ambiguous_name_asks_email(self):
         self.provider.messages['demo-4']=Mail('demo-4','Иван <one@example.invalid>','x','x')
         self.provider.messages['demo-5']=Mail('demo-5','Иван <two@example.invalid>','x','x')
