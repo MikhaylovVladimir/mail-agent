@@ -1,0 +1,2 @@
+-r requirements-exchange.txt
+msal>=1.30,<2

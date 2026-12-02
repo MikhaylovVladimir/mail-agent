@@ -25,7 +25,8 @@ def extract_text(path, ocr=None):
         data = path.read_bytes()
         for encoding in ('utf-8-sig', 'utf-16', 'cp1251'):
             try:
-                return data.decode(encoding)[:MAX_TEXT], 'Текст извлечён'
+                text=data.decode(encoding)
+                return text[:MAX_TEXT], ('Частично прочитано: достигнут лимит текста' if len(text)>MAX_TEXT else 'Текст извлечён')
             except UnicodeError:
                 pass
         return '', 'Неизвестная кодировка'
@@ -37,7 +38,10 @@ def extract_text(path, ocr=None):
             tree = ElementTree.fromstring(archive.read(info))
             text = '\n'.join(''.join(p.itertext()) for p in tree.iter()
                              if p.tag.endswith('}p'))
-            return text[:MAX_TEXT], 'Текст извлечён'
+            return text[:MAX_TEXT], ('Частично прочитано: достигнут лимит текста' if len(text)>MAX_TEXT else 'Текст извлечён')
+    if suffix == '.xlsx':
+        from document_reader import read_xlsx
+        return read_xlsx(path)
     return '', 'Формат пока не поддерживается'
 
 
@@ -91,11 +95,13 @@ class Catalog:
         temporary.write_text(json.dumps(sources, ensure_ascii=False), encoding='utf-8')
         temporary.replace(sidecar)
 
-    def scan(self):
+    def scan(self, stop=None):
         count = 0
         with self.connect() as db:
             db.execute('UPDATE files SET active=0')
             for path in self.root.rglob('*'):
+                if stop and stop.is_set():
+                    raise InterruptedError('Индексация остановлена пользователем.')
                 if not path.is_file() or any(part.startswith('.') for part in path.relative_to(self.root).parts):
                     continue
                 resolved = path.resolve()
@@ -111,6 +117,10 @@ class Catalog:
                         source = candidate if isinstance(candidate, dict) else {}
                     except (ValueError, OSError):
                         pass
+                # A deliberately marked signature image stays on disk but is
+                # excluded from the active catalogue on the next scan.
+                if source.get('signature_decoration') is True:
+                    continue
                 try:
                     if path.stat().st_size > MAX_BYTES:
                         digest = f'large:{path.stat().st_size}:{path.stat().st_mtime_ns}'

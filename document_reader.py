@@ -2,12 +2,60 @@
 import base64
 import io
 import json
+import re
+import unicodedata
 import urllib.parse
 import urllib.request
 
 MAX_PAGES = 20
 MAX_TEXT = 200000
 MAX_PIXELS = 25000000
+
+
+def unreliable_pdf_text(text):
+    """Detect obvious broken encodings, without guessing whether prose is true."""
+    visible=[ch for ch in text if not ch.isspace()]
+    if not visible:return False
+    damaged=sum(ch=='\ufffd' or unicodedata.category(ch) in {'Cc','Co','Cs'} for ch in visible)
+    cid_count=len(re.findall(r'\(cid:\s*\d+\)',text,re.I))
+    return damaged>=2 and damaged/len(visible)>=0.02 or cid_count>=3
+
+
+def read_xlsx(path):
+    """Read bounded cell values locally, without running spreadsheet formulas."""
+    import zipfile
+    from openpyxl import load_workbook
+    with zipfile.ZipFile(path) as archive:
+        entries=archive.infolist()
+        if len(entries)>10000 or sum(entry.file_size for entry in entries)>100*1024*1024:
+            return '', 'Файл слишком велик после распаковки'
+    workbook=load_workbook(path,read_only=True,data_only=False,keep_links=False)
+    parts=[];length=0;cells=0;formulas=0;partial=False
+    try:
+        for sheet in workbook.worksheets[:20]:
+            parts.append(f'[Лист {sheet.title}]')
+            bounded=sheet.max_row>20000 or sheet.max_column>200
+            for row in sheet.iter_rows(max_row=min(sheet.max_row,20000),max_col=min(sheet.max_column,200)):
+                for cell in row:
+                    if cell.value is None:continue
+                    cells+=1
+                    if cells>20000:
+                        partial=True;break
+                    value=str(cell.value).replace('\n',' ')[:2000]
+                    if cell.data_type=='f':formulas+=1
+                    line=f'{cell.coordinate}: {value}'
+                    if length+len(line)>MAX_TEXT:
+                        partial=True;break
+                    parts.append(line);length+=len(line)+1
+                if partial:break
+            if partial:break
+            if bounded:partial=True;break
+        if len(workbook.worksheets)>20:partial=True
+    finally:
+        workbook.close()
+    status='Частично прочитано: лимит листов, ячеек или текста' if partial else 'Excel: ячейки прочитаны'
+    if formulas:status+='; формулы показаны как текст, значения не пересчитываются'
+    return '\n'.join(parts),status
 
 
 class LocalOCR:
@@ -75,9 +123,11 @@ def read_pdf(path, ocr):
         for number, page in enumerate(reader.pages[:MAX_PAGES], 1):
             try:
                 text = (page.extract_text() or '').strip()
-                if not text:
+                damaged=bool(text and unreliable_pdf_text(text))
+                if not text or damaged:
                     if ocr is None:
-                        errors.append(f'страница {number}: OCR недоступно')
+                        reason='текст повреждён; OCR недоступно' if damaged else 'OCR недоступно'
+                        errors.append(f'страница {number}: {reason}')
                         continue
                     if rendered is None:
                         import pypdfium2
@@ -97,6 +147,9 @@ def read_pdf(path, ocr):
                         text = ocr(image)
                     finally:
                         image.close()
+                    if not text:
+                        errors.append(f'страница {number}: OCR не распознал текст')
+                        continue
                     used_ocr = True
                 sections.append(f'[Страница {number}]\n{text}')
             except Exception as error:

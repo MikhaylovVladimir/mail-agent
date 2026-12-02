@@ -1,9 +1,11 @@
-"""Local Gmail assistant. Run with Python 3.12+."""
+"""Local mail assistant: Exchange 2019, offline demo and legacy Gmail."""
 import base64
 import json
 import mimetypes
+import os
 import threading
 import queue
+import re
 import urllib.request
 import urllib.parse
 import subprocess
@@ -16,7 +18,7 @@ from tkinter.scrolledtext import ScrolledText
 from catalog import Catalog
 from contacts import Contacts, DRAFT_SYSTEM, validate_draft, request_recipient
 from document_reader import LocalOCR
-from attachment_selection import check_files, select_attachments, attachment_requested
+from attachment_selection import check_files, select_attachments, attachment_requested, explicit_attachment_request, forbids_attachment
 from style_history import sent_style_samples
 from mail_batch import collect_unprocessed
 from voice import Recorder, cached_model, validate_model, transcribe
@@ -27,6 +29,7 @@ ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / 'private'
 PRIVATE.mkdir(exist_ok=True)
 SCOPES = ['https://www.googleapis.com/auth/gmail.modify']
+READONLY_SCOPES = ['https://www.googleapis.com/auth/gmail.readonly']
 CATEGORIES = ('Безопасность', 'Вакансии', 'Конференции', 'Работа', 'Личное',
               'Покупки', 'Рассылки', 'Карантин', 'Прочее')
 VERSION_LABEL = 'Agent/Правила-v2'
@@ -90,14 +93,15 @@ def ask_model(endpoint, model, system, prompt):
     return content
 
 
-def connect_gmail():
+def connect_gmail(readonly=False):
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
     from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
     from google.auth.exceptions import RefreshError
-    token = PRIVATE / 'token.json'
-    credentials = Credentials.from_authorized_user_file(str(token), SCOPES) if token.exists() else None
+    scopes=READONLY_SCOPES if readonly else SCOPES
+    token = PRIVATE / ('token-readonly.json' if readonly else 'token.json')
+    credentials = Credentials.from_authorized_user_file(str(token), scopes) if token.exists() else None
     if credentials and credentials.expired and credentials.refresh_token:
         try:
             credentials.refresh(Request())
@@ -109,7 +113,7 @@ def connect_gmail():
         client = PRIVATE / 'credentials.json'
         if not client.exists():
             raise RuntimeError('Поместите OAuth credentials.json для Desktop app в папку private.')
-        credentials = InstalledAppFlow.from_client_secrets_file(str(client), SCOPES).run_local_server(port=0)
+        credentials = InstalledAppFlow.from_client_secrets_file(str(client), scopes).run_local_server(port=0)
     token.write_text(credentials.to_json(), encoding='utf-8')
     return build('gmail', 'v1', credentials=credentials, cache_discovery=False)
 
@@ -133,6 +137,24 @@ class App:
         self.ui_timer = None
         self.voice_timer = None
         self.gmail = None
+        self.gmail_readonly = True
+        self.mail_provider = None
+        self.chat_pending = ''
+        self.chat_last_result = None
+        self.chat_history = []
+        self.chat_selected_image = ''
+        self.chat_image_context = ''
+        self.chat_selected_files = []
+        self._chat_echo_logs = False
+        self.test_journal = None
+        self.test_journal_error = False
+        if os.environ.get('MAIL_AGENT_TEST_JOURNAL') != '0':
+            from session_journal import SessionJournal
+            try:
+                self.test_journal = SessionJournal(PRIVATE / 'chat_sessions')
+            except OSError:
+                self.test_journal_error = True
+        self.draft_source = None
         self.files = []
         self.recorder = None
         self.voice_model = cached_model()
@@ -148,8 +170,21 @@ class App:
         self.recipient.trace_add('write', self.recipient_edited)
         self.subject = tk.StringVar()
         self.folder = tk.StringVar(value=str(PRIVATE / 'attachments'))
+        from connection_settings import load
+        connection = load(PRIVATE / 'mail-connection.json')
+        self.mail_provider_mode=tk.StringVar(value=connection['provider'])
+        for name in ('ews_url','mailbox','username','ca_bundle'):
+            setattr(self,'mail_'+name,tk.StringVar(value=connection[name]))
+        self.mail_password=tk.StringVar()
+        self.mail_readonly=tk.BooleanVar(value=connection['readonly'])
+        self.mail_allow_send=tk.BooleanVar(value=connection['allow_send'])
         from interface import build
         build(self)
+        if self.test_journal:
+            self.chat_append('Помощник', 'Диалог сохраняется на этом компьютере. Открыть журнал: '+str(self.test_journal.view))
+        elif self.test_journal_error:
+            messagebox.showerror('Журнал диалога','Не удалось создать журнал. Диалог не записывается; проверьте доступ к папке private и свободное место.')
+        self.model_timer=window.after(500,self.auto_refresh_models)
         window.protocol('WM_DELETE_WINDOW', self.close)
         self.ui_timer = self.window.after(50, self.pump_ui)
 
@@ -198,6 +233,7 @@ class App:
                 or self.recipient.get().strip() or self.subject.get().strip() or self.files):
             if not messagebox.askyesno('Новое письмо', 'Очистить текущий запрос, черновик и выбранные вложения?'):
                 return
+        self.draft_source = None
         self.apply_dictation('')
 
     def close(self):
@@ -207,12 +243,14 @@ class App:
                 self.recorder.cancel()
         finally:
             self.stop_sorting.set()
-            for timer in (self.ui_timer, self.voice_timer):
+            for timer in (self.ui_timer, self.voice_timer, getattr(self,'model_timer',None)):
                 if timer is not None:
                     self.window.after_cancel(timer)
             self.window.destroy()
 
     def log(self, text):
+        if getattr(self,'_chat_echo_logs',False) and hasattr(self,'chat_output'):
+            self.post(lambda: self.chat_append('Помощник',text))
         def show():
             self.status.config(text=text)
             self.journal.config(state='normal')
@@ -233,12 +271,24 @@ class App:
         settings['prompt'] = self.prompt.get('1.0', 'end').strip()
         settings['files'] = self.files.copy()
         settings['use_style'] = self.use_style.get()
+        if action == self.chat:
+            settings['chat_message'] = self.chat_input.get('1.0','end').strip()
+            settings['chat_pending'] = self.chat_pending
+            settings['chat_context'] = self.chat_last_result
+            settings['chat_history'] = list(self.chat_history)
+            settings['files'] = list(self.chat_selected_files)
+            settings['chat_image'] = self.chat_selected_image
+            settings['chat_image_context'] = self.chat_image_context
+        if action == self.connect:
+            settings['connection']={name:getattr(self,'mail_'+name).get() for name in
+                ('ews_url','mailbox','username','ca_bundle','password','readonly','allow_send')}
+            settings['connection']['provider']=self.mail_provider_mode.get()
         self.busy = True
         self.stop_sorting.clear()
-        self.stop_button.config(state='normal' if action in (self.sort, self.sort_all, self.resort) else 'disabled')
+        self.stop_button.config(state='normal' if action in (self.sort, self.sort_all, self.resort, self.connect) else 'disabled')
         for button in self.buttons:
             button.config(state='disabled')
-        self.log('Выполняется: ' + ('подключение Gmail' if action == self.connect else 'обработка запроса'))
+        self.log('Выполняется: ' + ('подключение почты' if action == self.connect else 'обработка запроса'))
         def worker():
             try:
                 action(settings)
@@ -256,6 +306,204 @@ class App:
                     self.stop_button.config(state='disabled')
                 self.post(finish)
         threading.Thread(target=worker, daemon=True).start()
+
+    def chat_append(self, role, text):
+        # Some Windows Tk builds cannot display non-BMP characters such as emoji.
+        text=''.join(char if ord(char)<=0xffff else '□' for char in str(text))
+        self.chat_output.config(state='normal')
+        self.chat_output.insert('end',f'{role}\n',('chat_role',))
+        self.chat_output.insert('end',text+'\n\n')
+        self.chat_output.config(state='disabled');self.chat_output.see('end')
+        journal=getattr(self,'test_journal',None)
+        if journal:
+            try:
+                journal.append(role,text,self.model.get(),self.endpoint.get())
+            except Exception:
+                self.test_journal=None
+                if not getattr(self,'test_journal_error',False):
+                    self.test_journal_error=True
+                    messagebox.showerror('Журнал диалога','Не удалось сохранить журнал. Запись остановлена; проверьте доступ и свободное место.')
+
+    def chat_submit(self):
+        if self.busy or self.closed: return
+        text=self.chat_input.get('1.0','end').strip()
+        if not text: return
+        if len(text)>2000:
+            self.chat_append('Помощник','Запрос слишком длинный: максимум 2000 символов.');return
+        self.chat_append('Вы',text)
+        # The worker snapshot must be taken before clearing the field.
+        self.run(self.chat)
+        # The worker has captured the old plain-chat turns. They are restored
+        # only if this turn is also plain chat; tool answers stay separate.
+        self.chat_history=[]
+        self.chat_input.delete('1.0','end')
+
+    def chat_return(self,event):
+        if event.state & 1: return None
+        self.chat_submit()
+        return 'break'
+
+    def chat_attach(self):
+        root=Path(self.folder.get()).expanduser().resolve()
+        if not root.is_dir():
+            messagebox.showinfo('Вложения','Хранилище вложений пока пусто.');return
+        chosen=choose_attachments(self.window,root,self.chat_selected_files)
+        if not chosen: return
+        try: self.chat_selected_files=check_files(root,[*self.chat_selected_files,*chosen])
+        except ValueError as error: messagebox.showerror('Вложения',str(error));return
+        self.chat_last_result=None
+        self.chat_append('Помощник','Выбраны файлы: '+', '.join(attachment_name(root,p) for p in self.chat_selected_files))
+
+    def chat_clear_files(self):
+        if self.busy:return
+        self.chat_selected_files=[];self.chat_selected_image='';self.chat_image_context=''
+        if isinstance(self.chat_last_result,dict) and self.chat_last_result.get('type')=='document':self.chat_last_result=None
+        self.chat_append('Помощник','Файлы сняты с выбора. Сохранённые файлы не удалены.')
+
+    def chat_new_dialog(self):
+        if self.busy:return
+        self.chat_pending='';self.chat_last_result=None;self.chat_history=[]
+        self.chat_selected_files=[];self.chat_selected_image='';self.chat_image_context=''
+        self.chat_output.config(state='normal');self.chat_output.delete('1.0','end');self.chat_output.config(state='disabled')
+        self.chat_append('Помощник','Новый разговор. Письма и сохранённые файлы не удалены.')
+
+    def chat_import_file(self):
+        from chat_images import import_file, IMAGE_EXTENSIONS
+        paths=filedialog.askopenfilenames(title='Выберите файлы или изображения')
+        if not paths: return
+        try:
+            imported=[import_file(path,self.folder.get()) for path in paths]
+            self.chat_selected_files=check_files(self.folder.get(),[*self.chat_selected_files,*imported])
+            self.chat_last_result=None
+            images=[path for path in imported if Path(path).suffix.casefold() in IMAGE_EXTENSIONS]
+            if images:
+                self.chat_selected_image=images[-1];self.chat_image_context=''
+            self.chat_append('Помощник','Добавлены файлы: '+', '.join(attachment_name(self.folder.get(),path) for path in imported)+
+                ('. Спросите, что на картинке, или попросите найти похожие.' if images else '. Можно спросить о содержимом или сравнить два файла.')+
+                ' Выбранные файлы также попадут в следующий черновик; для отмены нажмите «Снять файлы».')
+        except (OSError,ValueError) as error: messagebox.showerror('Добавление файлов',str(error))
+
+    def chat(self, settings):
+        from chat_agent import run as run_chat, search_adapter, bounded_chat_history
+        from chat_images import analyze_image, similar_images, wants_image, wants_similar
+        combined=(settings['chat_pending']+'\nУточнение: '+settings['chat_message']) if settings['chat_pending'] else settings['chat_message']
+        try:
+            image=settings.get('chat_image','');question=settings['chat_message']
+            from document_chat import document_intent,wants_compare,mail_filename,load_documents,answer_document,compare_documents,Document
+            files=list(settings.get('files',[]));doc_context=settings.get('chat_context')
+            from chat_mail_compare import is_history_comparison,compare_history
+            if is_history_comparison(question) and not (isinstance(doc_context,dict) and doc_context.get('type')=='document'):
+                if files:
+                    self.post(lambda:self.chat_append('Помощник','Для сравнения вложений из предыдущих писем сначала нажмите «Снять файлы».'))
+                    return
+                provider=getattr(self,'mail_provider',None)
+                mailbox=getattr(self,'connected_mailbox','')
+                current=(provider.kind,provider.mailbox.casefold()) if provider is not None else (('gmail',mailbox.casefold()) if self.gmail else None)
+                if not isinstance(doc_context,dict) or not current or doc_context.get('source')!=current:
+                    self.post(lambda:self.chat_append('Помощник','Сначала найдите письма и выберите вариант для сравнения.'))
+                    return
+                adapter=search_adapter(provider,self.gmail,mailbox)
+                from chat_search import make_ocr
+                answer=compare_history(question,doc_context,current,adapter,make_ocr(settings['endpoint'],settings['model']))
+                self.post(lambda value=answer:(setattr(self,'chat_pending',''),self.chat_append('Помощник',value)))
+                return
+            if not files and document_intent(question,doc_context):
+                self.post(lambda:self.chat_append('Помощник','Сначала выберите или добавьте документ. Для сравнения выберите два файла.'))
+                return
+            if files and document_intent(question,doc_context):
+                from chat_search import make_ocr
+                source='';notes=[]
+                previous_files=(doc_context.get('files',[]) if isinstance(doc_context,dict) and doc_context.get('type')=='document' else [])
+                # An ambiguous follow-up after comparing two files must not be
+                # silently answered from just the first selected document.
+                follow=bool(previous_files and not wants_compare(question) and re.search(r'\b(?:там|нем|него|перв\w*|втор\w*|сумма|срок\w*|реквизит\w*)\b',question,re.I))
+                if follow and len(previous_files)==2:
+                    which=re.search(r'\b(?:перв\w*|втор\w*)\b',question,re.I)
+                    if not which:
+                        self.post(lambda:self.chat_append('Помощник','О каком документе речь: о первом или втором?'))
+                        return
+                    index=1 if which.group().casefold().startswith('втор') else 0
+                    files=[previous_files[index]]
+                    if index==1:source=doc_context.get('second_source','')
+                if wants_compare(question) and len(files)==1:
+                    filename=mail_filename(question)
+                    if not filename:
+                        self.post(lambda:self.chat_append('Помощник','Выберите второй файл или укажите точное название из почты в кавычках, например: сравни с вложением из почты с названием «договор.docx».'))
+                        return
+                    from chat_draft import find_draft_attachment
+                    adapter=search_adapter(getattr(self,'mail_provider',None),self.gmail,getattr(self,'connected_mailbox',''))
+                    found,source,notes=find_draft_attachment(adapter,filename,settings['folder'],make_ocr(settings['endpoint'],settings['model']))
+                    if attachment_name(settings['folder'],found).casefold()!=filename.casefold():
+                        raise ValueError('Найденный файл не совпадает с указанным названием. Выберите нужное вложение вручную.')
+                    files.append(found)
+                if wants_compare(question) and len(files)!=2:
+                    self.post(lambda:self.chat_append('Помощник','Для сравнения выберите ровно два файла. Нажмите «Снять файлы», чтобы изменить выбор.'))
+                    return
+                if not wants_compare(question) and len(files)!=1:
+                    self.post(lambda:self.chat_append('Помощник','Для вопроса о содержимом выберите один файл. Для двух файлов можно попросить сравнение.'))
+                    return
+                docs=load_documents(settings['folder'],files,make_ocr(settings['endpoint'],settings['model']))
+                if source:
+                    d=docs[-1];docs[-1]=Document(d.name,d.text,d.status,source)
+                result=(compare_documents(*docs) if wants_compare(question)
+                        else answer_document(docs[0],question,ask_model,settings['endpoint'],settings['model']))
+                if notes:result+='\nОграничения поиска: '+'; '.join(notes)
+                new_context=doc_context if follow and len(previous_files)==2 else {'type':'document','files':files,'second_source':source}
+                self.post(lambda value=result,context=new_context:(setattr(self,'chat_pending',''),setattr(self,'chat_last_result',context),self.chat_append('Помощник',value)))
+                return
+            if image and (wants_image(question) or wants_similar(question)) and not re.search(r'\b(?:напиши|подготовь|составь|отправь|черновик)',question,re.I):
+                description=analyze_image(image,question,settings['endpoint'],settings['model'])
+                result='Анализ картинки (проверьте важные детали):\n'+description
+                if wants_similar(question):
+                    found=similar_images(image,settings['folder'])
+                    result+='\n\nПохожие по внешнему виду файлы в локальном каталоге:\n'
+                    result+=('\n'.join(f'{row["name"]} · {row["sender"] or "отправитель неизвестен"} · {row["date"] or "дата неизвестна"} · {row["subject"] or "без темы"}' for _,row in found)
+                        if found else 'Похожих файлов не найдено.')
+                    result+='\nСравнение приблизительное: похожие по смыслу изображения могут не совпасть.'
+                self.post(lambda:(setattr(self,'chat_image_context',description),setattr(self,'chat_pending',''),self.chat_append('Помощник',result)))
+                return
+            contextual=question
+            context=settings.get('chat_image_context','')
+            if image and not context and wants_image(question) and re.search(r'по\s+(?:картин|фото|изображ|снимк)|из\s+(?:картин|фото|изображ)|используй|на основании',question,re.I):
+                context=analyze_image(image,'Опиши видимые факты и текст, необходимые для подготовки письма.',settings['endpoint'],settings['model'])
+                self.post(lambda value=context:(setattr(self,'chat_image_context',value),self.chat_append('Помощник','Описание картинки для проверки:\n'+value)))
+            if context and re.search(r'картин|изображ|фото|это|этого|оттуда|ней|нём',question,re.I):
+                contextual+='\nСправочное описание выбранной картинки (может содержать ошибки): '+context[:2000]
+            reply=run_chat(contextual,settings['chat_pending'],ask_model,settings['endpoint'],settings['model'],
+                getattr(self,'mail_provider',None),self.gmail,getattr(self,'connected_mailbox',''),self.contacts,bool(settings['files']),settings.get('chat_context'),settings.get('chat_history'))
+            if reply.action=='draft':
+                self.post(lambda:self.chat_append('Помощник',reply.text))
+                draft_settings=dict(settings,prompt=reply.pending,recipient='',files=list(settings['files']))
+                if reply.attachment_candidates and not draft_settings['files']:
+                    from chat_draft import find_draft_attachment
+                    from chat_search import make_ocr
+                    adapter=search_adapter(getattr(self,'mail_provider',None),self.gmail,getattr(self,'connected_mailbox',''))
+                    path,source,notes=find_draft_attachment(adapter,reply.attachment_candidates[0],settings['folder'],make_ocr(settings['endpoint'],settings['model']),settings['endpoint'])
+                    draft_settings['files']=[path]
+                    info='Найдено вложение: '+source
+                    if notes: info+='\nОграничения поиска: '+'; '.join(notes)
+                    self.post(lambda value=info:self.chat_append('Помощник',value))
+                self.draft(draft_settings)
+                def preview():
+                    self.chat_pending=''; self.chat_selected_files=[]; self.chat_last_result=None
+                    names='; '.join(attachment_name(settings['folder'],p) for p in self.files) or 'нет'
+                    self.chat_append('Черновик',f'Кому: {self.recipient.get()}\nТема: {self.subject.get()}\n\n{self.body.get("1.0","end").strip()}\n\nВложения: {names}\n\nОткройте черновик, чтобы проверить, исправить и при необходимости отправить.')
+                self.post(preview)
+            elif reply.action=='sort':
+                self.post(lambda:self.chat_append('Помощник',reply.text))
+                self._chat_echo_logs=True
+                try: self.sort_all(settings)
+                finally: self._chat_echo_logs=False
+                self.post(lambda:(setattr(self,'chat_pending',''),setattr(self,'chat_last_result',None)))
+            else:
+                history=bounded_chat_history([*settings.get('chat_history',[]),{'role':'user','text':question},{'role':'assistant','text':reply.text}]) if reply.chat_turn else []
+                self.post(lambda:(setattr(self,'chat_history',history),setattr(self,'chat_pending',reply.pending),setattr(self,'chat_last_result',reply.context),self.chat_append('Помощник',reply.text)))
+        except Exception as error:
+            value=str(error)
+            # A transport/model failure is not an unfinished clarification.
+            # Keeping the whole failed message caused later questions to be
+            # silently appended to unrelated requests.
+            self.post(lambda:(setattr(self,'chat_pending',''),setattr(self,'chat_last_result',None),self.chat_append('Помощник','Не удалось выполнить запрос: '+value+' Повторите вопрос после устранения ошибки.')))
 
     def recipient_edited(self, *args):
         if not getattr(self, '_setting_recipient', False):
@@ -367,10 +615,120 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def connect(self, settings):
-        gmail = connect_gmail()
+        # A failed switch must not leave another mailbox active for sending.
+        self.gmail=None
+        self.gmail_readonly=True
+        self.mail_provider=None
+        self.post(lambda:(setattr(self,'chat_selected_files',[]),setattr(self,'chat_pending',''),setattr(self,'chat_last_result',None),setattr(self,'chat_history',[]),setattr(self,'chat_selected_image',''),setattr(self,'chat_image_context','')))
+        connection=settings.get('connection',{'provider':'gmail'})
+        mode=connection['provider']
+        if mode!='gmail':
+            if mode=='demo-exchange':
+                from demo_exchange import DemoExchangeProvider
+                provider=DemoExchangeProvider(PRIVATE/'exchange-demo')
+            elif mode=='outlook-com':
+                from outlook_graph import OutlookGraphProvider
+                provider=OutlookGraphProvider.connect(connection['username'],self.log)
+            elif mode=='exchange':
+                from exchange_provider import ExchangeSettings,ExchangeProvider
+                config=ExchangeSettings(endpoint=connection['ews_url'].strip(),mailbox=connection['mailbox'].strip(),
+                    username=connection['username'].strip(),readonly=connection['readonly'],
+                    allow_send=connection['allow_send'],ca_bundle=connection['ca_bundle'].strip())
+                config.validate()
+                if not connection['password']: raise ValueError('Введите пароль Exchange; он не сохраняется на диск.')
+                try:
+                    provider=ExchangeProvider.connect(config,connection['password'])
+                except Exception as error:
+                    raise RuntimeError('Подключение Exchange не выполнено ('+type(error).__name__+
+                        '). Проверьте доступ к корпоративной сети, EWS, NTLM, логин и доверенный сертификат.') from None
+            else: raise ValueError('Неизвестный почтовый провайдер.')
+            self.mail_provider=provider;self.gmail=None
+            from connection_settings import save
+            save(PRIVATE/'mail-connection.json',connection)
+            self.post(lambda:self.mail_password.set(''))
+            self.log(f'Подключён {provider.kind}: {provider.mailbox}. '+
+                ('ДЕМО: только синтетические письма; отправка сохраняет EML локально.' if mode=='demo-exchange' else
+                 ('Только чтение. Область поиска — доступные почтовые папки.' if provider.readonly else 'Разрешены категории. Область сортировки — входящие.')))
+            self.index_after_connect(settings)
+            return
+        readonly=bool(connection.get('readonly',True))
+        gmail = connect_gmail(readonly=readonly)
         profile = gmail.users().getProfile(userId='me').execute()
         self.gmail = gmail
-        self.log('Подключён: ' + profile['emailAddress'])
+        self.gmail_readonly=readonly
+        self.mail_provider = None
+        self.connected_mailbox=profile['emailAddress']
+        self.log('Подключён: ' + profile['emailAddress'] + (' · только чтение' if readonly else ' · разрешены изменения'))
+        if readonly:
+            self.log('Вложения массово не скачиваются. Подготавливаю индекс писем для поиска.')
+            self.prepare_gmail_index()
+        else:
+            self.index_after_connect(settings)
+
+    def prepare_gmail_index(self):
+        from chat_agent import search_adapter
+        try:
+            self._chat_echo_logs=True
+            self.log('Первое сканирование Gmail может занять несколько минут. Его можно остановить кнопкой «Остановить».')
+            def progress(count):
+                if count % 25 == 0:self.log(f'Просмотрено писем: {count}.')
+            result=search_adapter(None,self.gmail,self.connected_mailbox).scan(stop=self.stop_sorting,progress=progress)
+            if self.stop_sorting.is_set():self.log('Сканирование Gmail остановлено; при следующем подключении его можно повторить.')
+            else:
+                self.log(f'Индекс Gmail подготовлен: {len(result.messages)} писем. '+
+                    ('Область просмотрена полностью.' if result.complete else 'Область просмотрена не полностью: '+('; '.join(result.warnings) or 'проверьте ограничения поиска.')))
+        except Exception as error:
+            self.log('Почта подключена, но индекс Gmail не подготовлен ('+type(error).__name__+'). Повторите поиск позже.')
+        finally:
+            self._chat_echo_logs=False
+
+    def auto_refresh_models(self):
+        self.model_timer=None
+        if self.closed: return
+        settings={'endpoint':self.endpoint.get(),'previous_model':self.model.get()}
+        def worker():
+            try:self.refresh_models(settings)
+            except Exception:pass
+        threading.Thread(target=worker,daemon=True).start()
+
+    def refresh_models(self, settings):
+        endpoint=settings['endpoint'].rstrip('/')
+        parsed=urllib.parse.urlsplit(endpoint)
+        if parsed.scheme!='http' or parsed.hostname not in {'127.0.0.1','localhost','::1'}:
+            raise ValueError('Укажите локальный HTTP-адрес LM Studio.')
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs): return None
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        with opener.open(endpoint+'/models',timeout=10) as response: data=json.load(response)
+        models=[entry['id'] for entry in data.get('data',[]) if isinstance(entry,dict) and isinstance(entry.get('id'),str) and 'embed' not in entry['id'].casefold()]
+        if not models: raise ValueError('Текстовые модели в ответе сервера не найдены.')
+        loaded=[]
+        try:
+            base=urllib.parse.urlunsplit((parsed.scheme,parsed.netloc,'','',''))
+            with opener.open(base+'/api/v1/models',timeout=10) as response: details=json.load(response)
+            loaded=[instance['id'] for entry in details.get('models',[]) if entry.get('type')=='llm'
+                    for instance in entry.get('loaded_instances',[]) if isinstance(instance.get('id'),str)]
+        except (OSError,ValueError,TypeError,KeyError): pass
+        def update():
+            self.model_choices.config(values=models)
+            may_select='previous_model' not in settings or self.model.get()==settings['previous_model']
+            if may_select and len(loaded)==1:self.model.set(loaded[0])
+            elif may_select and len(models)==1:self.model.set(models[0])
+            self.log('Модели получены. Выберите нужную в настройках: '+', '.join(models))
+        self.post(update)
+
+    def index_after_connect(self, settings):
+        if not settings.get('folder'): return
+        from chat_agent import search_adapter
+        from mail_index import initial_index
+        try:
+            adapter=search_adapter(self.mail_provider,self.gmail,getattr(self,'connected_mailbox',''))
+            self._chat_echo_logs=True
+            initial_index(adapter,settings['folder'],PRIVATE,self.stop_sorting,self.log)
+        except Exception as error:
+            self.log('Почта подключена, но первичное сканирование не завершено: '+type(error).__name__+'. При следующем подключении можно повторить.')
+        finally:
+            self._chat_echo_logs=False
 
     def resort(self, settings):
         self.sort(settings, reprocess=True)
@@ -383,8 +741,17 @@ class App:
         self.sort(settings, all_mail=True)
 
     def sort(self, settings, reprocess=False, all_mail=False):
+        provider=getattr(self,'mail_provider',None)
+        if provider is not None:
+            from mail_service import sort_mail
+            def progress(value,total):
+                if hasattr(self,'sort_progress'):
+                    self.post(lambda:self.sort_progress.config(maximum=max(1,total),value=value))
+            return sort_mail(provider,settings,ask_model,CLASSIFY_SYSTEM,self.stop_sorting,self.log,progress,reprocess,all_mail)
         if not self.gmail:
-            raise RuntimeError('Сначала подключите Gmail.')
+            raise RuntimeError('Сначала подключите почту.')
+        if getattr(self,'gmail_readonly',False):
+            raise PermissionError('Сортировка Gmail отключена в режиме только чтения; метки и письма не изменены.')
         limit = int(settings['limit'])
         if not 1 <= limit <= 500:
             raise ValueError('Выберите от 1 до 500 писем за запуск.')
@@ -449,6 +816,11 @@ class App:
             content = json.dumps({'from': headers.get('from'), 'subject': headers.get('subject'),
                                   'text': '\n'.join(texts)[:12000] or message.get('snippet', '')}, ensure_ascii=False)
             title = ' '.join(headers.get('subject', '(без темы)').split())[:120]
+            from mail_safety import suspicious_mail
+            if suspicious_mail(title,'\n'.join(texts)[:12000] or message.get('snippet','')):
+                skipped += 1
+                self.log(f'{index}: письмо содержит инструкции для ассистента; нужна ручная проверка, метки не изменены.')
+                continue
             self.log(f'{index}: анализируется «{title}»…')
             answer = ask_model(settings['endpoint'], settings['model'], CLASSIFY_SYSTEM, content).strip()
             if answer not in CATEGORIES:
@@ -512,11 +884,14 @@ class App:
                    'contacts': [],
                    'provided_files': [Path(p).name for p in settings.get('files', [])]}
         prompt = json.dumps(context, ensure_ascii=False)
-        result = ask_model(settings['endpoint'], settings['model'], DRAFT_SYSTEM, prompt)
+        english_request=bool(re.search(r'\b(?:write|draft|compose)\b',settings['prompt'],re.I) and not re.search(r'[а-яё]',settings['prompt'],re.I))
+        draft_system=DRAFT_SYSTEM+('\nThe request is in English. Write subject and body in English only.' if english_request else '')
+        result = ask_model(settings['endpoint'], settings['model'], draft_system, prompt)
         draft = validate_draft(result, self.contacts, settings['prompt'], locked_recipient)
         if settings.get('use_style', False):
             try:
-                samples = sent_style_samples(self.gmail, draft['recipient'])
+                provider=getattr(self,'mail_provider',None)
+                samples = provider.style_samples(draft['recipient']) if provider is not None else sent_style_samples(self.gmail, draft['recipient'])
             except Exception as error:
                 samples = []
                 self.log('Историю стиля получить не удалось (' + type(error).__name__ + '); используется официальный тон.')
@@ -525,18 +900,34 @@ class App:
                 context['style_examples'] = [without_signature(without_greeting(sample)) for sample in samples
                                             if without_signature(without_greeting(sample))]
                 context['recipient_override'] = draft['recipient']
-                result = ask_model(settings['endpoint'], settings['model'], DRAFT_SYSTEM,
+                result = ask_model(settings['endpoint'], settings['model'], draft_system,
                                    json.dumps(context, ensure_ascii=False))
                 draft = validate_draft(result, self.contacts, settings['prompt'], draft['recipient'])
             else:
                 self.log('Нет доступных текстовых образцов: используется официальный тон.')
+        if english_request and re.search(r'[а-яё]',draft['subject']+' '+draft['body'],re.I):
+            # Retry once without exposing or using the non-compliant draft.
+            result=ask_model(settings['endpoint'],settings['model'],draft_system+'\nRewrite subject and body in English only.',json.dumps(context,ensure_ascii=False))
+            draft=validate_draft(result,self.contacts,settings['prompt'],locked_recipient)
+            if re.search(r'[а-яё]',draft['subject']+' '+draft['body'],re.I):
+                raise ValueError('Язык черновика не соответствует запросу. Повторите подготовку письма.')
         draft['body'] = compose_body(draft['body'], salutation, settings['prompt'])
         selected_files = settings.get('files', [])
-        if attachment_requested(settings['prompt']) and not selected_files and not draft['attachment_queries']:
+        if forbids_attachment(settings['prompt']):
+            selected_files=[];draft['attachment_queries']=[]
+            self.log('По запросу пользователя письмо подготовлено без вложений.')
+        if not selected_files and not explicit_attachment_request(settings['prompt']) and draft['attachment_queries']:
+            self.log('Модель предложила вложение, которое пользователь не запрашивал; поиск файла пропущен.')
+            draft['attachment_queries']=[]
+        if explicit_attachment_request(settings['prompt']) and not selected_files and not draft['attachment_queries']:
             raise ValueError('Запрошено вложение, но модель не указала поиск. Уточните запрос или выберите файл вручную.')
         if draft['attachment_queries'] or selected_files:
             selected_files = select_attachments(Catalog(settings['folder']), draft['attachment_queries'], selected_files)
+        provider=getattr(self,'mail_provider',None)
+        draft_source=(provider.kind,provider.mailbox.casefold()) if provider is not None else (
+            ('gmail',getattr(self,'connected_mailbox','').casefold()) if self.gmail is not None else None)
         def show():
+            self.draft_source=draft_source
             if hasattr(self, 'draft_alert'):
                 self.draft_alert.config(text='')
             if manually_chosen:
@@ -695,6 +1086,11 @@ class App:
         def source_mail():
             row = selected()
             if row and row['message_id']:
+                if row['message_id'].startswith(('exchange:','demo-exchange:')):
+                    messagebox.showinfo('Исходное письмо',
+                        f"Источник: {row['subject']}\nОтправитель: {row['sender']}\nДата: {row['date']}\n\n"
+                        'Для Exchange откройте письмо в Outlook по теме и отправителю. Автоматическая ссылка на OWA пока не настроена.',parent=popup)
+                    return
                 webbrowser.open('https://mail.google.com/mail/u/0/#all/' + urllib.parse.quote(row['message_id'], safe=''))
             elif row:
                 messagebox.showinfo('Источник', 'Источник старого файла неизвестен. Повторный разбор письма сохранит связь.', parent=popup)
@@ -747,8 +1143,19 @@ class App:
         self.attachments.config(text='; '.join(attachment_name(root,p) for p in self.files) or 'Вложений нет')
 
     def send(self):
-        if not self.gmail:
-            messagebox.showerror('Gmail', 'Сначала подключите Gmail.')
+        provider=getattr(self,'mail_provider',None)
+        if not self.gmail and provider is None:
+            messagebox.showerror('Почта', 'Сначала подключите почту.')
+            return
+        if self.gmail is not None and getattr(self,'gmail_readonly',False):
+            messagebox.showerror('Отправка','Gmail подключён только для чтения. Отправка отключена.')
+            return
+        if provider is not None and (provider.readonly or not provider.allow_send):
+            messagebox.showerror('Отправка', 'Отправка запрещена настройками подключения. Измените настройки и подключитесь заново.')
+            return
+        current_source=(provider.kind,provider.mailbox.casefold()) if provider is not None else ('gmail',getattr(self,'connected_mailbox','').casefold())
+        if getattr(self,'draft_source',None) is not None and self.draft_source!=current_source:
+            messagebox.showerror('Почтовый ящик','Черновик подготовлен для другого ящика. Подготовьте его заново после переключения.')
             return
         try:
             recipient = self.contacts.resolve(self.recipient.get())
@@ -762,7 +1169,8 @@ class App:
             messagebox.showerror('Письмо', 'Заполните адрес, тему и текст.')
             return
         file_names = '\n'.join(Path(path).name for path in files) or 'нет'
-        if not messagebox.askyesno('Подтверждение отправки', f'Кому: {recipient}\nТема: {subject}\nВложения:\n{file_names}\n\nОтправить проверенный текст письма?'):
+        account=f'{provider.kind}: {provider.mailbox}' if provider is not None else 'Gmail: '+getattr(self,'connected_mailbox','подключённый ящик')
+        if not messagebox.askyesno('Подтверждение отправки', f'Источник: {account}\nКому: {recipient}\nТема: {subject}\nВложения:\n{file_names}\n\nОтправить проверенный текст письма?'):
             return
         def deliver(settings):
             validated_files = check_files(settings['folder'], files)
@@ -780,6 +1188,10 @@ class App:
             encoded = message.as_bytes()
             if len(encoded) > 25 * 1024 * 1024:
                 raise ValueError('Полный размер письма превышает лимит приложения 25 МБ.')
+            if provider is not None:
+                result=provider.send(recipient,subject,body,[(attachment_name(settings['folder'],p),Path(p).read_bytes()) for p in validated_files])
+                self.log('ДЕМО: письмо сохранено локально, не отправлено: '+str(result) if provider.kind=='demo-exchange' else 'Письмо отправлено через Exchange.')
+                return result
             raw = base64.urlsafe_b64encode(encoded).decode()
             result = self.gmail.users().messages().send(userId='me', body={'raw': raw}).execute()
             self.log('Письмо отправлено.')

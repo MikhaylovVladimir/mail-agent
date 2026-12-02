@@ -2,12 +2,12 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
 from catalog import Catalog
-from document_reader import LocalOCR, read_pdf, read_image
+from document_reader import LocalOCR, read_pdf, read_image, unreliable_pdf_text
 
 
 def text_pdf(path):
@@ -59,6 +59,27 @@ class DocumentTests(unittest.TestCase):
         self.assertIn('OCR', status)
         ocr.assert_called_once()
         self.assertGreater(ocr.call_args.args[0].width, 100)
+
+    def test_obvious_broken_text_triggers_real_page_render_and_ocr(self):
+        path=self.root/'damaged.pdf'
+        with sample_image() as image:image.save(path,'PDF')
+        ocr=Mock(return_value='Счёт 7500 рублей')
+        with patch('pypdf._page.PageObject.extract_text',return_value='\ufffd\ufffd\ufffd\ufffd'):
+            text,status=read_pdf(path,ocr)
+        self.assertIn('7500',text);self.assertNotIn('\ufffd',text)
+        self.assertIn('OCR',status);ocr.assert_called_once()
+
+    def test_broken_text_is_not_presented_as_success_without_ocr(self):
+        path=self.root/'damaged.pdf'
+        with sample_image() as image:image.save(path,'PDF')
+        with patch('pypdf._page.PageObject.extract_text',return_value='(cid:1)(cid:2)(cid:3)'):
+            text,status=read_pdf(path,None)
+        self.assertEqual(text,'');self.assertIn('повреждён',status)
+        self.assertIn('недоступно',status)
+
+    def test_cyrillic_and_numbers_are_not_mistaken_for_broken_text(self):
+        for value in ('Договор № 123 от 05.11.2026', 'Сумма: 7 500 ₽', 'A-1', '123456'):
+            with self.subTest(value=value):self.assertFalse(unreliable_pdf_text(value))
 
     def test_missing_ocr_encrypted_pdf_and_bad_pdf(self):
         path = self.root / 'scan.pdf'

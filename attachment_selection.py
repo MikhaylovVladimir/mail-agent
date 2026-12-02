@@ -6,6 +6,17 @@ import re
 def attachment_requested(request):
     return re.search(r'\b(?:приложи(?:ть|те)?|прикрепи(?:ть|те)?|вложи(?:ть|те)?)\b', request.casefold()) is not None
 
+def forbids_attachment(request):
+    value=request.casefold().replace('ё','е')
+    return bool(re.search(r'\b(?:без\s+(?:вложени\w*|файл\w*|приложенн\w*|прикрепленн\w*)|не\s+(?:прикрепля\w*|прилаг\w*|прикрепи\w*|приложи\w*|вкладыва\w*))',value))
+
+def explicit_attachment_request(request):
+    value=request.casefold().replace('ё','е')
+    if forbids_attachment(value):
+        return False
+    return bool(attachment_requested(value) or re.search(
+        r'\b(?:с\s+(?:файлом|документом|вложением|отчетом|картинкой|фото|приложенн\w*|прикрепленн\w*)|во\s+вложени[ие]|файл\s+во\s+вложении|attach|attached|attachment|enclos\w*)\b',value))
+
 
 def check_files(root, paths):
     root = Path(root).expanduser().resolve()

@@ -1,0 +1,10 @@
+# Native Windows Exchange/offline build without Google OAuth dependencies.
+exchangelib==5.6.0
+openpyxl==3.1.5
+pypdf>=5,<7
+pypdfium2>=4,<6
+Pillow>=11,<13
+faster-whisper>=1.1,<2
+sounddevice>=0.5,<1
+numpy>=2,<3
+av>=11,<17

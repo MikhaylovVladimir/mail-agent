@@ -75,7 +75,7 @@ def build(app):
     header = ttk.Frame(window, padding=(24, 16))
     header.pack(fill='x')
     ttk.Label(header, text='Почтовый агент', font=('Segoe UI', 16, 'bold')).pack(side='left')
-    ttk.Label(header, text='Локальная обработка · Gmail', style='Muted.TLabel').pack(side='right')
+    ttk.Label(header, text='Локальная обработка · Exchange / демо / Gmail', style='Muted.TLabel').pack(side='right')
     shell = ttk.Frame(window)
     shell.pack(fill='both', expand=True)
     sidebar = ttk.Frame(shell, padding=(16, 18), width=190)
@@ -86,12 +86,13 @@ def build(app):
     content.columnconfigure(0, weight=1)
     app.pages = {}
     app.nav_buttons = {}
-    for name in ('Почта', 'Новое письмо', 'Вложения', 'Контакты', 'Настройки'):
+    for name in ('Чат', 'Почта', 'Новое письмо', 'Вложения', 'Контакты', 'Подключение', 'Настройки'):
         page = ttk.Frame(content)
         page.grid(row=0, column=0, sticky='nsew')
         app.pages[name] = page
         button = ttk.Button(sidebar, text=name, command=lambda n=name: app.show_page(n))
-        button.pack(fill='x', pady=5)
+        if name not in ('Почта','Новое письмо','Вложения'):
+            button.pack(fill='x', pady=5)
         app.nav_buttons[name] = button
         ttk.Label(page, text=name, style='Title.TLabel').pack(anchor='w', pady=(0, 16))
     app.buttons = []
@@ -114,13 +115,32 @@ def build(app):
                               foreground='#25324a', insertbackground='#365fdf')
         return widget
 
+    chat=app.pages['Чат']
+    ttk.Label(chat,text='Спросите о письмах или попросите подготовить черновик.',style='Muted.TLabel').pack(anchor='w',pady=(0,8))
+    app.chat_output=text(chat,12)
+    app.chat_output.tag_configure('chat_role',foreground='#365fdf',font=('Segoe UI',10,'bold'))
+    app.chat_output.pack(fill='both',expand=True,pady=(0,8));app.chat_output.config(state='disabled')
+    app.chat_input=text(chat,3);app.chat_input.pack(fill='x');app.chat_input.bind('<Return>',app.chat_return)
+    chat_actions=ttk.Frame(chat);chat_actions.pack(fill='x',pady=5)
+    button(chat_actions,'Отправить в чат',app.chat_submit,True)
+    button(chat_actions,'Выбрать вложение',app.chat_attach)
+    button(chat_actions,'Добавить файл или картинку',app.chat_import_file)
+    ttk.Button(chat_actions,text='Проверить черновик',command=lambda:app.show_page('Новое письмо')).pack(side='left',padx=8)
+    ttk.Button(chat_actions,text='Каталог вложений',command=lambda:app.show_page('Вложения')).pack(side='left')
+    ttk.Button(chat_actions,text='Остановить сканирование',command=app.request_stop).pack(side='left',padx=8)
+    chat_files=ttk.Frame(chat);chat_files.pack(fill='x',pady=(0,5))
+    ttk.Button(chat_files,text='Снять файлы',command=app.chat_clear_files).pack(side='left')
+    ttk.Button(chat_files,text='Новый разговор',command=app.chat_new_dialog).pack(side='left',padx=8)
+    ttk.Label(chat,text='Enter — отправить запрос · Shift+Enter — новая строка · Отправка письма только после подтверждения.',style='Muted.TLabel').pack(anchor='w')
+    app.chat_append('Помощник','Выберите источник на странице «Подключение». Можно спросить: «Сколько писем от supplier@example.invalid?» или «Кто прислал счёт за бумагу?»')
+
     mail = app.pages['Почта']
     ttk.Label(mail, text='Порядок во входящих', font=('Segoe UI', 14, 'bold')).pack(anchor='w')
-    ttk.Label(mail, text='Разберите новую и старую почту. Уже обработанные письма будут пропущены.',
+    ttk.Label(mail, text='Exchange: только входящие. Gmail: выбранная почта. В режиме чтения категории — только предпросмотр.',
               style='Muted.TLabel').pack(anchor='w', pady=10)
     row = ttk.Frame(mail)
     row.pack(fill='x')
-    button(row, 'Подключить Gmail', lambda: app.run(app.connect))
+    button(row, 'Подключить почту', lambda: app.run(app.connect))
     button(row, 'Разобрать партию', lambda: app.run(app.sort))
     row = ttk.Frame(mail)
     row.pack(fill='x', pady=12)
@@ -166,10 +186,38 @@ def build(app):
     button(row, 'Убрать вложения', app.clear_attachments)
     button(row, 'Новое письмо', app.new_letter)
     button(row, 'Проверить и отправить', app.send, True)
+    ttk.Button(row,text='Вернуться в чат',command=lambda:app.show_page('Чат')).pack(side='left',padx=8)
 
+    settings = app.pages['Подключение']
+    ttk.Label(settings,text='Почтовое подключение',font=('Segoe UI',12,'bold')).pack(anchor='w',pady=(0,6))
+    ttk.Label(settings,text='exchange — сервер компании; outlook-com — личный Outlook.com только для чтения; demo-exchange — демо; gmail — прежнее подключение.',style='Muted.TLabel').pack(anchor='w')
+    # The provider object and selected provider name are separate state.
+    ttk.Combobox(settings,textvariable=app.mail_provider_mode,state='readonly',values=('exchange','outlook-com','demo-exchange','gmail')).pack(fill='x',pady=5)
+    connection_row=ttk.Frame(settings);connection_row.pack(fill='x')
+    for column,(title,variable) in enumerate([('EWS HTTPS URL',app.mail_ews_url),('Почтовый ящик',app.mail_mailbox)]):
+        box=ttk.Frame(connection_row);box.pack(side='left',fill='x',expand=True,padx=(0,8))
+        field(box,title,variable)
+    connection_row=ttk.Frame(settings);connection_row.pack(fill='x')
+    for title,variable,secret in [('Доменный логин / Client ID для Outlook.com',app.mail_username,False),('Пароль Exchange · не сохраняется',app.mail_password,True)]:
+        box=ttk.Frame(connection_row);box.pack(side='left',fill='x',expand=True,padx=(0,8))
+        ttk.Label(box,text=title).pack(anchor='w')
+        ttk.Entry(box,textvariable=variable,show='*' if secret else '').pack(fill='x',pady=3)
+    field(settings,'CA bundle PEM · необязательно',app.mail_ca_bundle)
+    flags=ttk.Frame(settings);flags.pack(fill='x',pady=5)
+    ttk.Checkbutton(flags,text='Только чтение',variable=app.mail_readonly).pack(side='left')
+    ttk.Label(settings,text='Для Gmail режим только чтения запрашивает отдельное разрешение Google и не запускает массовую загрузку вложений.',style='Muted.TLabel').pack(anchor='w')
+    ttk.Checkbutton(flags,text='Разрешить отправку с подтверждением',variable=app.mail_allow_send).pack(side='left',padx=12)
+    ttk.Label(settings,text='После изменения подключения нажмите «Подключить почту». Exchange: NTLM, явный адрес EWS, проверка TLS.',style='Muted.TLabel').pack(anchor='w',pady=(0,8))
+    button(settings,'Подключить выбранный источник',lambda:app.run(app.connect),True)
+    ttk.Label(settings,text='Демо работает без корпоративной сети. Реальное подключение Exchange проверяется внутри компании.\nКатегории и отправка разрешаются отдельно; пароль не записывается на диск.',style='Muted.TLabel').pack(anchor='w',pady=10)
     settings = app.pages['Настройки']
-    for title, variable in [('Адрес LM Studio API', app.endpoint), ('Модель для писем и OCR', app.model),
-                            ('Писем в одной партии', app.limit), ('Хранилище почтовых вложений', app.folder)]:
+    field(settings,'Адрес LM Studio API',app.endpoint)
+    ttk.Label(settings,text='Модель для писем и изображений').pack(anchor='w',pady=(10,4))
+    app.model_choices=ttk.Combobox(settings,textvariable=app.model,state='normal')
+    app.model_choices.pack(fill='x')
+    button(settings,'Получить список моделей',lambda:app.run(app.refresh_models))
+    ttk.Label(settings,text='Если моделей несколько, выберите нужную из списка. Доступность файла не гарантирует, что модель загружена.',style='Muted.TLabel').pack(anchor='w')
+    for title, variable in [('Писем в одной партии', app.limit), ('Хранилище почтовых вложений', app.folder)]:
         field(settings, title, variable)
     ttk.Label(settings, text='Распознавание речи работает отдельной локальной моделью.', style='Muted.TLabel').pack(anchor='w', pady=20)
     app.voice_settings = ttk.Button(settings, text='Выбрать модель речи…', command=app.choose_voice_model)
@@ -178,7 +226,7 @@ def build(app):
               style='Muted.TLabel').pack(anchor='w', pady=20)
     footer = ttk.Frame(window, padding=(24, 10))
     footer.pack(side='bottom', fill='x', before=shell)
-    app.status = ttk.Label(footer, text='Готово. Подключите Gmail в разделе «Почта».', wraplength=900)
+    app.status = ttk.Label(footer, text='Готово. Выберите источник в настройках и подключите почту.', wraplength=900)
     app.status.pack(side='left')
     ttk.Button(footer, text='Открыть журнал', command=lambda: app.show_page('Почта')).pack(side='right')
-    app.show_page('Новое письмо')
+    app.show_page('Чат')

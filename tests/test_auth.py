@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-from app import connect_gmail, SCOPES
+from app import connect_gmail, SCOPES, READONLY_SCOPES
 
 
 class AuthTests(unittest.TestCase):
@@ -26,6 +26,17 @@ class AuthTests(unittest.TestCase):
         load.assert_called_once_with(str(self.root/'token.json'), SCOPES)
         flow.assert_not_called()
         self.assertFalse(build.call_args.kwargs['cache_discovery'])
+
+    def test_readonly_uses_own_token_and_minimal_scope(self):
+        (self.root/'credentials.json').write_text('{}')
+        (self.root/'token.json').write_text('existing broad token')
+        with patch('google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file') as flow, \
+             patch('googleapiclient.discovery.build'):
+            flow.return_value.run_local_server.return_value=self.credentials
+            connect_gmail(readonly=True)
+        flow.assert_called_once_with(str(self.root/'credentials.json'),READONLY_SCOPES)
+        self.assertEqual((self.root/'token.json').read_text(),'existing broad token')
+        self.assertTrue((self.root/'token-readonly.json').exists())
 
     def test_expired_refresh_success(self):
         (self.root/'token.json').write_text('{}')

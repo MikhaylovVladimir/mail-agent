@@ -1,0 +1,15 @@
+*
+!Dockerfile
+!requirements-container.txt
+!mail_container.py
+!chat_agent.py
+!chat_search.py
+!mail_dates.py
+!mail_provider.py
+!gmail_local_index.py
+!demo_exchange.py
+!contacts.py
+!attachment_selection.py
+!catalog.py
+!exchange_provider.py
+!document_reader.py

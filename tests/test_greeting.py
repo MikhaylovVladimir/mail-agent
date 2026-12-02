@@ -10,6 +10,21 @@ from greeting import compose_body
 
 
 class GreetingTests(unittest.TestCase):
+    def test_twenty_inline_sentences_are_not_discarded_as_greetings(self):
+        greetings=['Здравствуйте','Добрый день','Добрый вечер','Доброе утро','Приветствую']
+        sentences=['документы готовы.','отчёт подготовлен.','письмо получено.','договор согласован.']
+        for greeting in greetings:
+            for sentence in sentences:
+                with self.subTest(greeting=greeting,sentence=sentence):
+                    self.assertEqual(compose_body(greeting+', '+sentence),'Здравствуйте!\n\n'+sentence)
+    def test_inline_name_before_or_after_greeting_is_not_carried_to_body(self):
+        for text in ['Здравствуйте, Сергей! Документы готовы.',
+                     'Добрый день, Иван Петрович, документы готовы.',
+                     'Сергей, добрый день, документы готовы.']:
+            with self.subTest(text=text):
+                result=compose_body(text)
+                self.assertNotIn('Сергей',result);self.assertNotIn('Иван',result)
+                self.assertIn('документы готовы',result.casefold())
     def test_untrusted_greetings_are_replaced(self):
         for opening in ('Здравствуйте, Сергей!', 'Добрый день, Иван Петрович!',
                         'Уважаемый Алексей,', 'Пётр, добрый день!', 'Сергей Сергеевич,', 'Доброго дня, Сергей!'):

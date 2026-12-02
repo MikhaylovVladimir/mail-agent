@@ -1,0 +1,26 @@
+﻿{
+    "date":  "2026-11-05",
+    "version":  "0.13.0-beta.1",
+    "tests_total":  158,
+    "passed":  148,
+    "skipped":  10,
+    "failed":  0,
+    "elapsed_seconds":  40.335,
+    "exchange_and_demo_tests":  24,
+    "live_exchange_verified":  false,
+    "new_model_quality_measured":  false,
+    "validation":  [
+                       "Existing regression suite",
+                       "Synthetic EWS adapter contracts",
+                       "Offline mailbox processing and EML-only sending",
+                       "Tk connection and send permission checks",
+                       "Visual review with native DPI"
+                   ],
+    "limitations":  [
+                        "Company Exchange server unavailable",
+                        "Initial authentication implementation is EWS NTLM only",
+                        "Exchange scope is Inbox without subfolders",
+                        "OWA deep link not implemented",
+                        "Docker phase deferred"
+                    ]
+}
